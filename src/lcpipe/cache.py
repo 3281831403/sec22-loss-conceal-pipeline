@@ -1,23 +1,22 @@
 """Bounded store for assembled concealment plan results.
 
 The key of an entry is the repair profile and the limit: the two things that
-decide how long a result list may be.  When the store is full one resident is
-dropped so a burst of distinct concealment plans cannot grow it without bound;
-picking the victim at random keeps admission unbiased when the popularity of
-concealment plans shifts.
+decide how long a result list may be.  When the store is full the oldest
+resident is dropped, so a burst of distinct concealment plans cannot grow it
+without bound and the eviction order stays reproducible from run to run.
+A capacity of zero turns the store off entirely: nothing is admitted.
 
-Values are handed back exactly as they were stored."""
+Values are handed back exactly as they were stored; callers must treat them
+as read-only."""
 
 from __future__ import annotations
-
-import random
 
 
 class Cache:
     """A small key/value store with a bounded resident count."""
 
     def __init__(self, capacity=8):
-        self.capacity = int(capacity)
+        self.capacity = max(0, int(capacity))
         self._data = {}
         self.hits = 0
         self.misses = 0
@@ -35,10 +34,12 @@ class Cache:
         return None
 
     def put(self, spec, value):
+        if self.capacity <= 0:
+            return
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data)
-            self._data.pop(random.choice(victims))
+        if key not in self._data:
+            while len(self._data) >= self.capacity:
+                self._data.pop(next(iter(self._data)))
         self._data[key] = value
 
     def stats(self):
