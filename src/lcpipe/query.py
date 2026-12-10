@@ -1,14 +1,18 @@
 """concealment plan validation and result assembly.
 
-Validation is kept shallow on purpose: the caller is the planning entry point,
-the table already types the repair profile, and a deep check would duplicate
-the work.
+Validation is strict: a plan carries exactly ``profile``, ``min_score`` and
+``limit``; the profile must be a known repair profile, the floor an integer
+in 0..1000 and the limit an integer in 1..50.  Anything else is turned away
+before it can touch the store, the stats or the meter.
 
-Assembly walks the loss report table, orders the result best first and trims it
-to the limit before the floor is applied, so a floor never has to look at more
-entries than the caller asked for.
+Assembly walks only the posting list of the requested repair profile,
+orders the candidates best first (ties broken by stream name so the answer
+is stable), and applies the floor before trimming to the limit.  The
+assembled, still-unfiltered list is what goes into the store, so every
+floor and limit over the same profile and limit sees the same candidates.
 
-One unit is charged per loss report examined."""
+A miss is charged one unit per emitted hit; a store hit is charged nothing.
+"""
 
 from __future__ import annotations
 
@@ -27,21 +31,29 @@ def validate(spec):
     """Return ``(ok, reason)`` for a concealment plan."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    if "profile" not in spec or "min_score" not in spec or "limit" not in spec:
+    if set(spec) != set(_FIELDS):
         return False, "bad_keys"
-    if spec["profile"] not in index_mod.BUCKET_BY_NAME:
+    profile = spec["profile"]
+    if not isinstance(profile, str) or profile not in index_mod.BUCKET_BY_NAME:
         return False, "bad_bucket"
+    floor = spec["min_score"]
+    if isinstance(floor, bool) or not isinstance(floor, int):
+        return False, "bad_floor"
+    if not 0 <= floor <= QUALITY_MAX:
+        return False, "bad_floor"
+    limit = spec["limit"]
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return False, "bad_limit"
+    if not 1 <= limit <= LIMIT_MAX:
+        return False, "bad_limit"
     return True, ""
-
-
-_NAME_FIELD = "stream"
 
 
 def _hit(record, name, score):
     return {
         "id": record[_NAME_FIELD],
         "profile": name,
-        "score": round(float(score), 3),
+        "score": int(score),
         "ms": int(record["jitter"]),
     }
 
@@ -52,15 +64,20 @@ def run(index, cache, spec, meter=None):
     name = spec["profile"]
     limit = spec["limit"]
     floor = spec["min_score"]
-    bucket = index_mod.BUCKET_BY_NAME[name]
 
-    hits = cache.get(spec)
-    if hits is None:
-        hits = []
-        for record in index["records"]:
-            meter.charge(1)
-            hits.append(_hit(record, name, index_mod.score_of(record, bucket)))
-        cache.put(spec, hits)
-    hits.sort(key=lambda hit: -hit["score"])
-    del hits[limit:]
-    return [hit for hit in hits if hit["score"] >= floor]
+    cached = cache.get(spec)
+    miss = cached is None
+    if miss:
+        bucket = index_mod.BUCKET_BY_NAME[name]
+        records = index["records"]
+        rows = []
+        for record_id in index["postings"][name]:
+            record = records[record_id]
+            rows.append(_hit(record, name, index_mod.score_of(record, bucket)))
+        rows.sort(key=lambda hit: (-hit["score"], hit["id"]))
+        cache.put(spec, rows)
+        cached = rows
+    hits = [hit for hit in cached if hit["score"] >= floor][:limit]
+    if miss:
+        meter.charge(len(hits))
+    return hits
